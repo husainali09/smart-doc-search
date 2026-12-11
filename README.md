@@ -6,7 +6,11 @@ It is a Retrieval-Augmented Generation (RAG) app: a React frontend, an Express A
 
 ## Features
 
-- Upload a PDF by drag and drop or file picker
+- Upload a PDF by drag and drop or file picker, with a loading screen while it is processed
+- Read the PDF and chat about it side by side: the preview on the left, the chat on the right (stacked on narrow screens)
+- Each answer lists the pages it drew on; clicking a page number opens that page in the preview
+- Suggested starter questions, and an "Upload another PDF" button that replaces the document
+- Admin "Clear session" (settings icon, password protected) that deletes every stored document to free database space
 - Page-by-page text extraction, so every passage keeps its page number
 - Overlapping text chunks, so a sentence cut at a chunk boundary still appears whole in a neighbouring chunk
 - Semantic search limited to the uploaded document
@@ -22,7 +26,7 @@ It is a Retrieval-Augmented Generation (RAG) app: a React frontend, an Express A
 | PDF parsing | `pdf-parse` 2 |
 | AI SDKs | Anthropic SDK (`@anthropic-ai/sdk`) for Claude; Vercel AI SDK (`ai`, `@ai-sdk/google`) for Gemini |
 | Embedding model | `gemini-embedding-001`, 768 dimensions |
-| Answer model | Chosen by the user from the provider's live model list; defaults `claude-opus-5-5` or `gemini-3.5-flash-lite` |
+| Answer model | Chosen by the user from the provider's live model list; defaults `claude-opus-5-5` or `gemini-4-hydrogen` |
 | Database | PostgreSQL with pgvector (Supabase works), accessed through `pg` |
 
 ## Project structure
@@ -33,10 +37,14 @@ smart-doc-search/
 │   ├── public/                  Static files, including sample.pdf
 │   ├── src/
 │   │   ├── components/
-│   │   │   ├── UploadPanel.jsx  PDF picker, drag and drop, file type check
-│   │   │   └── ChatPanel.jsx    Model picker, question form and messages
+│   │   │   ├── UploadScreen.jsx     Drop zone and file picker shown before a PDF is loaded
+│   │   │   ├── ProcessingScreen.jsx Loader with elapsed time while the PDF is indexed
+│   │   │   ├── PdfViewer.jsx        PDF preview (the browser's built-in viewer)
+│   │   │   ├── ChatPanel.jsx        Model picker, messages, page links, question box
+│   │   │   └── SettingsMenu.jsx     Settings icon and the admin Clear session dialog
 │   │   ├── api.js               Calls to /upload, /ask and /models
-│   │   ├── App.jsx              App state: document, messages, model, errors
+│   │   ├── files.js             PDF check and file size formatting
+│   │   ├── App.jsx              App state and screens: upload, processing, preview + chat
 │   │   ├── App.css, index.css   Styles
 │   │   └── main.jsx             React entry point
 │   ├── index.html
@@ -49,8 +57,10 @@ smart-doc-search/
 │   │   ├── google.js            Lists Gemini models; answers with Gemini
 │   │   └── embeddings.js        Embeddings (always Gemini)
 │   ├── server.js                Express app: upload, indexing, search, answers
+│   ├── admin.js                 Admin routes: password check and Clear session
 │   ├── schema.sql               Database tables and vector index
-│   ├── .env                     Secrets (you create this; never commit it)
+│   ├── .env.example             Template for .env with placeholder values
+│   ├── .env                     Secrets (you create this from .env.example; never commit it)
 │   └── package.json
 ├── .gitignore
 └── README.md
@@ -80,7 +90,7 @@ Set `AI_PROVIDER` in `server/.env`, then restart the backend, which prints the a
 | `AI_PROVIDER` | Default answer model | Code |
 | --- | --- | --- |
 | `claude` (default if unset) | `claude-opus-5-5` | [server/ai/claude.js](server/ai/claude.js) |
-| `google` | `gemini-3.5-flash-lite` | [server/ai/google.js](server/ai/google.js) |
+| `google` | `gemini-4-hydrogen` | [server/ai/google.js](server/ai/google.js) |
 
 The setting changes only who writes the answers. Embeddings always use Gemini, because Claude has no embedding model and questions must be embedded by the same model as the stored chunks. You can switch providers without uploading documents again, but the Google key is always required.
 
@@ -88,11 +98,21 @@ The setting changes only who writes the answers. Embeddings always use Gemini, b
 
 The provider is fixed by `.env`; the model is chosen in the app. The backend asks the provider's API which models it offers (`GET /models`), and the Ask panel shows them in a **Model** dropdown. The choice is saved in the browser per provider, and each answer is labelled with the model that wrote it.
 
-- **Google:** the Gemini API lists every model, including speech, image, music, embedding and live-audio ones. Only Gemini and Gemma models that write text are shown.
+- **Google:** the Gemini API lists about 70 models, most of them paid-only, retired, or not for text answers. The app offers five free-tier models, best first, set in `OFFERED_MODELS` in [server/ai/google.js](server/ai/google.js):
+
+  | Model | Notes |
+  | --- | --- |
+  | `gemini-4-hydrogen` | Default. Newest generation on the free tier |
+  | `gemini-3.8-flash` | Most capable Flash model |
+  | `gemini-3.6-flash` | Previous Flash |
+  | `gemini-3.5-flash-lite` | Fast, high-volume |
+  | `gemini-3.1-flash-lite` | Fastest and lightest |
+
+  A model drops out of the list if Google stops listing it. Free-tier daily limits are set per project; check them in Google AI Studio.
 - **Claude:** every model on the Anthropic Models API is shown. Settings an older model does not accept (effort, refusal fallbacks) are left out for it.
 - The list is cached for 10 minutes; restart the backend to refresh it sooner.
 - Set `AI_MODEL` in `server/.env` to change the default model. If it is not in the list, the first listed model is preselected instead and a warning is printed at startup.
-- A listed model is not always usable with your key. Some are retired for new users and some have no free-tier quota. Those return a short error asking you to choose another model.
+- A model can still fail on the day: out of free-tier quota (429) or busy at Google (503). Those return a short error asking you to choose another model.
 - If the model list cannot be loaded, the app still works with the default model.
 
 The Claude API is billed separately from a Claude subscription (Pro or Max), so the account behind the API key needs its own credit.
@@ -130,7 +150,13 @@ psql "<your-database-url>" -f server/schema.sql
 
 ### 3. Add environment variables
 
-Create `server/.env`:
+Copy the example file, then replace the placeholders with your own values:
+
+```bash
+cp server/.env.example server/.env
+```
+
+On Windows PowerShell: `Copy-Item server/.env.example server/.env`. The result looks like this:
 
 ```env
 DATABASE_URL=postgresql://USER:PASSWORD@HOST:5432/DATABASE
@@ -139,6 +165,8 @@ ANTHROPIC_API_KEY=your-anthropic-api-key
 AI_PROVIDER=claude
 # Optional: default answer model (otherwise the provider's built-in default)
 # AI_MODEL=claude-opus-5-5
+# Password for the admin Clear session action (leave unset to turn it off)
+ADMIN_PASSWORD=choose-a-strong-password
 ```
 
 | Variable | Purpose |
@@ -147,7 +175,8 @@ AI_PROVIDER=claude
 | `GOOGLE_GENERATIVE_AI_API_KEY` | Embeddings, and answers when `AI_PROVIDER=google` (always required) |
 | `ANTHROPIC_API_KEY` | Answers when `AI_PROVIDER=claude` |
 | `AI_PROVIDER` | `claude` (default) or `google` |
-| `AI_MODEL` | Optional default answer model, e.g. `gemini-3.5-flash` |
+| `AI_MODEL` | Optional default answer model, e.g. `gemini-3.8-flash` |
+| `ADMIN_PASSWORD` | Password for the admin Clear session action. Unset turns the action off |
 | `PORT` | Optional backend port (default `3000`); hosting platforms usually set it |
 
 ### 4. Run the app
@@ -211,10 +240,10 @@ Lists the models of the provider set by `AI_PROVIDER`.
 ```json
 {
   "provider": "google",
-  "defaultModel": "gemini-3.5-flash-lite",
+  "defaultModel": "gemini-4-hydrogen",
   "models": [
-    { "id": "gemini-3.5-flash", "name": "Gemini 3.5 Flash" },
-    { "id": "gemini-3.5-flash-lite", "name": "Gemini 3.5 Flash Lite" }
+    { "id": "gemini-4-hydrogen", "name": "Gemini 4 Hydrogen" },
+    { "id": "gemini-3.8-flash", "name": "Gemini 3.8 Flash" }
   ]
 }
 ```
@@ -227,14 +256,14 @@ Lists the models of the provider set by `AI_PROVIDER`.
 {
   "documentId": "<document id>",
   "question": "What is the harbor code?",
-  "model": "gemini-3.5-flash"
+  "model": "gemini-3.8-flash"
 }
 ```
 
 ```json
 {
   "answer": "The harbor code is blue-heron-42.",
-  "model": { "id": "gemini-3.5-flash", "name": "Gemini 3.5 Flash" },
+  "model": { "id": "gemini-3.8-flash", "name": "Gemini 3.8 Flash" },
   "sources": [
     { "pageNumber": 1, "content": "The harbor code is blue-heron-42." }
   ]
@@ -242,6 +271,18 @@ Lists the models of the provider set by `AI_PROVIDER`.
 ```
 
 Answer wording varies between requests. If the document has no chunks, or the ID does not exist, `sources` is empty, `model` is left out, and the answer says no relevant information was found.
+
+### `POST /admin/clear`
+
+Deletes every document and passage (`TRUNCATE`, which also frees the disk space and restarts the ids). Send `{ "password": "<ADMIN_PASSWORD>" }`.
+
+```json
+{ "deletedDocuments": 4, "deletedChunks": 14 }
+```
+
+A wrong password returns `401`. After 5 wrong passwords from the same address within 15 minutes, it returns `429` until the 15 minutes are up (the count resets when the backend restarts). Without `ADMIN_PASSWORD` set, it returns `503`.
+
+In the app, the settings icon in the top bar opens **Clear session**, which asks for the password, then returns to the upload screen.
 
 ### Errors
 
@@ -251,19 +292,22 @@ Errors are returned as `{ "error": "message" }`.
 | --- | --- |
 | `400` | No file was sent, `question` or `documentId` is missing, or `model` is not offered by the provider or not available to the API key |
 | `429` | The chosen model has no quota left on the API key, or is rate-limited |
+| `503` | The chosen Gemini model is busy at Google |
 | `500` | PDF parsing, Claude, Gemini, or database failure |
 | `502` | `GET /models` could not reach the provider's API |
 
 ## Database
 
+The tables are in their own schema, `smart_search`, so the app can share a Supabase project with other apps. The server names the schema in every query (`smart_search.documents`), so it does not depend on the connection's `search_path`. That works with both the direct connection and Supabase's connection pooler. To use a different schema, change `DOCUMENTS_TABLE` and `CHUNKS_TABLE` in [server/server.js](server/server.js) and the schema name in `schema.sql`.
+
 | Table | Columns |
 | --- | --- |
-| `documents` | `id`, `filename`, `storage_path` (not used yet), `created_at` |
-| `document_chunks` | `id`, `document_id`, `page_number`, `content`, `embedding vector(768)` |
+| `smart_search.documents` | `id`, `filename`, `storage_path` (not used yet), `created_at` |
+| `smart_search.document_chunks` | `id`, `document_id`, `page_number`, `content`, `embedding vector(768)` |
 
 Deleting a document also deletes its chunks. An HNSW index on `embedding` speeds up cosine similarity search.
 
-`schema.sql` creates `uuid` IDs. A database created from an earlier version may use integer IDs instead. The code works with either, but `create table if not exists` will not convert existing tables.
+`schema.sql` creates `uuid` IDs. A database created from an earlier version may use integer IDs instead. The code works with either, but `create table if not exists` will not convert existing tables. Tables created in the `public` schema by an earlier version can be moved with the statements at the end of `schema.sql`.
 
 ## Current limitations
 

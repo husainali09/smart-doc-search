@@ -3,25 +3,23 @@ import { APICallError, RetryError, generateText } from 'ai';
 import { google } from '@ai-sdk/google';
 
 export const name = 'google';
-export const defaultModel = 'gemini-3.5-flash-lite';
 export const apiKeyName = 'GOOGLE_GENERATIVE_AI_API_KEY';
 
 const MODELS_URL = 'https://generativelanguage.googleapis.com/v1beta/models';
 
-// The Gemini API lists every model, including ones that cannot write a text
-// answer (speech, image, music, embedding, live audio, agents). Keep only
-// Gemini and Gemma models that generate text.
-const NOT_TEXT_ANSWER =
-	/tts|image|embedding|live|audio|transcribe|robotics|computer-use|customtools|nano-banana|omni|decision/;
+// The models users can choose from, best first. All five are on the Gemini
+// API free tier (Dec 2026). The Gemini API lists about 70 models, most of them
+// paid-only, retired, or not for text answers, so only these are offered.
+// A model is shown only while the API still lists it.
+const OFFERED_MODELS = [
+	'gemini-4-hydrogen', // newest generation on the free tier
+	'gemini-3.8-flash', // most capable Flash model
+	'gemini-3.6-flash', // previous Flash
+	'gemini-3.5-flash-lite', // fast, high-volume
+	'gemini-3.1-flash-lite', // fastest and lightest
+];
 
-function isTextAnswerModel(model) {
-	const id = model.name.replace(/^models\//, '');
-	return (
-		model.supportedGenerationMethods?.includes('generateContent') &&
-		/^(gemini|gemma)-/.test(id) &&
-		!NOT_TEXT_ANSWER.test(id)
-	);
-}
+export const defaultModel = OFFERED_MODELS[0];
 
 export async function listModels() {
 	const found = [];
@@ -39,9 +37,12 @@ export async function listModels() {
 		pageToken = body.nextPageToken ?? '';
 	} while (pageToken);
 
-	return found.filter(isTextAnswerModel).map((model) => ({
-		id: model.name.replace(/^models\//, ''),
-		name: model.displayName || model.name,
+	const listed = new Map(
+		found.map((model) => [model.name.replace(/^models\//, ''), model.displayName])
+	);
+	return OFFERED_MODELS.filter((id) => listed.has(id)).map((id) => ({
+		id,
+		name: listed.get(id) || id,
 	}));
 }
 
@@ -66,18 +67,20 @@ export async function generateAnswer({ context, question, model }) {
 	} catch (caught) {
 		// After its automatic retries, the AI SDK wraps the last API error
 		const error = RetryError.isInstance(caught) ? caught.lastError : caught;
-		// Listed models are not all usable with every key: some are retired for
-		// new users (404) and some have no free-tier quota (429).
-		if (APICallError.isInstance(error) && [404, 429].includes(error.statusCode)) {
-			const reason =
-				error.statusCode === 404
-					? 'is not available to this API key'
-					: 'has no quota left on this API key, or is rate-limited';
+		// Turn the common model errors into a short message: retired for this key
+		// (404), out of free-tier quota (429), or overloaded at Google (503)
+		const reasons = {
+			404: { text: 'is not available to this API key', status: 400 },
+			429: { text: 'has no quota left on this API key, or is rate-limited', status: 429 },
+			503: { text: 'is busy at Google right now', status: 503 },
+		};
+		const reason = APICallError.isInstance(error) ? reasons[error.statusCode] : undefined;
+		if (reason) {
 			const friendly = new Error(
-				`${model.name} ${reason}. Choose another model or try again later.`,
+				`${model.name} ${reason.text}. Choose another model or try again later.`,
 				{ cause: error }
 			);
-			friendly.httpStatus = error.statusCode === 429 ? 429 : 400;
+			friendly.httpStatus = reason.status;
 			throw friendly;
 		}
 		throw caught;

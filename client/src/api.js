@@ -19,6 +19,17 @@ export async function uploadPdf(file) {
   return response.json()
 }
 
+// Admin only: deletes every document and passage on the server
+export async function clearAllData(password) {
+  const response = await fetch('/admin/clear', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ password }),
+  })
+  if (!response.ok) await readError(response)
+  return response.json()
+}
+
 export async function fetchModels() {
   const response = await fetch('/models')
   if (!response.ok) await readError(response)

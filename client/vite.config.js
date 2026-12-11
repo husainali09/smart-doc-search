@@ -8,6 +8,7 @@ export default defineConfig({
       '/upload': 'http://localhost:3000',
       '/ask': 'http://localhost:3000',
       '/models': 'http://localhost:3000',
+      '/admin': 'http://localhost:3000',
     },
   },
 })

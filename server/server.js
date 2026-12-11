@@ -6,6 +6,7 @@ import { PDFParse } from 'pdf-parse';
 import pg from 'pg';
 import { createProvider } from './ai/index.js';
 import { embedChunks, embedQuestion } from './ai/embeddings.js';
+import { registerAdminRoutes } from './admin.js';
 
 const provider = createProvider();
 
@@ -14,6 +15,14 @@ app.use(cors({ origin: 'http://localhost:5173' }));
 app.use(express.json());
 const upload = multer({ storage: multer.memoryStorage() });
 const pool = new pg.Pool({ connectionString: process.env.DATABASE_URL });
+
+// This app's tables live in their own schema, because the Supabase project is
+// shared with other apps. Names are schema-qualified rather than relying on
+// search_path, which Supabase's connection pooler does not keep.
+const DOCUMENTS_TABLE = 'smart_search.documents';
+const CHUNKS_TABLE = 'smart_search.document_chunks';
+
+registerAdminRoutes(app, pool, { documentsTable: DOCUMENTS_TABLE, chunksTable: CHUNKS_TABLE });
 
 // Helper: Split text into ~1000-char chunks with 150-char overlap
 function chunkText(text, chunkSize = 1000, overlap = 150) {
@@ -65,7 +74,7 @@ app.post('/upload', upload.single('file'), async (req, res) => {
 		try {
 			await client.query('BEGIN');
 			const docRes = await client.query(
-				'INSERT INTO documents (filename) VALUES ($1) RETURNING id',
+				`INSERT INTO ${DOCUMENTS_TABLE} (filename) VALUES ($1) RETURNING id`,
 				[req.file.originalname]
 			);
 			const documentId = docRes.rows[0].id;
@@ -74,7 +83,7 @@ app.post('/upload', upload.single('file'), async (req, res) => {
 				// pgvector expects arrays formatted like '[0.12, -0.45, ...]'
 				const vectorString = `[${embeddings[i].join(',')}]`;
 				await client.query(
-					`INSERT INTO document_chunks (document_id, page_number, content, embedding)
+					`INSERT INTO ${CHUNKS_TABLE} (document_id, page_number, content, embedding)
            VALUES ($1, $2, $3, $4)`,
 					[documentId, allChunks[i].pageNumber, allChunks[i].content, vectorString]
 				);
@@ -139,7 +148,7 @@ app.post('/ask', async (req, res) => {
 
 		const result = await pool.query(
 			`SELECT content, page_number
-             FROM document_chunks
+             FROM ${CHUNKS_TABLE}
              WHERE document_id = $2
              ORDER BY embedding <=> $1::vector
              LIMIT 5`,
